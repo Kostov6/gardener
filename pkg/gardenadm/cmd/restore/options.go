@@ -34,6 +34,12 @@ type Options struct {
 	// If it has exactly one zone configured, that zone is automatically applied and the flag is optional.
 	// If it has no zones configured, this flag must not be set.
 	Zone string
+	// Initless indicates whether the restore should stop after the bootstrap sync point instead of running the full
+	// init flow. When set, the restored control plane is brought up on the bootstrap etcd (seeded from the snapshot)
+	// with gardener-node-agent, gardener-resource-manager, the extensions and the system components, but the
+	// etcd-druid takeover and the remaining control-plane reconcile are skipped. The restored control plane is then
+	// expected to reconcile itself back to health.
+	Initless bool
 }
 
 // ParseArgs parses the arguments to the options.
@@ -87,4 +93,5 @@ func (o *Options) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.BackupDataPath, "backup-data-path", "", "Local path on the node where the etcd backup data is stored. Expected structure: <backupBucketsRoot>/<bucketName>/<namespace>--<uid>/etcd-main/v2")
 	fs.StringVar(&o.PriorNodeName, "prior-node-name", "", "The name of the prior control plane node. Required in order to cleanup stale resources.")
 	fs.StringVarP(&o.Zone, "zone", "z", "", "Availability zone of the new machine where the prior node is being restored to. Required if the control plane worker pool in the Shoot has multiple zones configured. Optional if exactly one zone is configured (applied automatically). Must not be set if no zones are configured.")
+	fs.BoolVar(&o.Initless, "initless", false, "If set, the restore stops after the bootstrap sync point: the restored control plane is brought up on the bootstrap etcd (seeded from the snapshot) with gardener-node-agent, gardener-resource-manager, the extensions and the system components, but the etcd-druid takeover and the remaining control-plane reconcile are skipped. The restored control plane is then expected to reconcile itself back to health.")
 }

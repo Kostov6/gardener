@@ -66,6 +66,10 @@ func run(ctx context.Context, opts *Options) error {
 		UseBootstrapEtcd: false,
 		UseHostNetwork:   false,
 		Zone:             opts.Zone,
+		// When set, the init flow stops after the bootstrap sync point and does not perform the etcd-druid takeover or
+		// the remaining control-plane reconcile. The restored control plane keeps running on the bootstrap etcd
+		// (seeded from the snapshot) and is expected to reconcile itself back to health.
+		Initless: opts.Initless,
 	}
 
 	// Track restore progress with a marker file so that a failed restore can be retried. The gardenlet deployment
