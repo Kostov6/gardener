@@ -220,6 +220,10 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 				"-d", configDirOnNode,
 				"--prior-node-name="+machineContainerName(0),
 				"--backup-data-path="+backupDataPathOnNode,
+				// Initless restore: bring the restored control plane up on the bootstrap etcd (seeded from the
+				// snapshot) and stop at the bootstrap sync point. The etcd-druid takeover and the remaining
+				// control-plane reconcile are skipped; the restored control plane reconciles itself back to health.
+				"--initless",
 				"--log-level=debug",
 			)
 			Expect(err).NotTo(HaveOccurred())
