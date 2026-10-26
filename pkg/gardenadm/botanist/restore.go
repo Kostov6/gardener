@@ -16,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -26,7 +28,13 @@ import (
 	"github.com/gardener/gardener/pkg/gardenlet/operation/botanist"
 	"github.com/gardener/gardener/pkg/utils/flow"
 	kubernetesutils "github.com/gardener/gardener/pkg/utils/kubernetes"
+	"github.com/gardener/gardener/pkg/utils/retry"
 )
+
+// annotationRestartSystemdServices is the Node annotation the gardener-node-agent watches to restart systemd services.
+// Its value is a comma-separated list of systemd unit names. gardenadm sets it to trigger a kubelet restart on
+// surviving worker Nodes; the gardener-node-agent removes it again once the restart has been performed.
+const annotationRestartSystemdServices = "worker.gardener.cloud/restart-systemd-services"
 
 // DeletePriorNode deletes the Node object of the prior control plane Node that was lost during the disaster.
 func (b *GardenadmBotanist) DeletePriorNode(ctx context.Context, realClient client.Client, priorNodeName string) error {
@@ -233,4 +241,73 @@ func (b *GardenadmBotanist) ScaleUpGardenlet(ctx context.Context, realClient cli
 	}
 
 	return nil
+}
+
+// RestartKubeletOnWorkerNodes triggers a kubelet restart on all surviving worker Nodes by setting the
+// `worker.gardener.cloud/restart-systemd-services` annotation, which the gardener-node-agent acts upon, and then waits
+// until the gardener-node-agent has removed the annotation again on every annotated Node. This confirms the restart was
+// actually processed rather than merely requested.
+//
+// Worker Nodes survive the disaster (only the control plane Node is lost/restored), so their kubelets keep the Pods
+// from the prior cluster in their local cache. After the control plane is restored, the API server's Node authorizer
+// graph has no edge for those stale Pods, so kubelet status syncs are denied ("no relationship found between node ...
+// and this object"). Because the API returns a forbidden (not a not-found) error, the kubelet never evicts them and
+// retries forever, starving its sync loop - which prevents newly scheduled Pods from starting and old Pods from
+// terminating on the worker. Restarting the kubelet rebuilds its cache from the restored API server and clears the
+// stale entries. This applies even on a same-node control-plane restore, since the worker Nodes still carry a stale
+// cache regardless of whether the control-plane Node name changed.
+func (b *GardenadmBotanist) RestartKubeletOnWorkerNodes(ctx context.Context, realClient client.Client) error {
+	// Worker pool names vary, so select Nodes that carry the worker-pool label rather than a specific value.
+	requirement, err := labels.NewRequirement(v1beta1constants.LabelWorkerPool, selection.Exists, nil)
+	if err != nil {
+		return fmt.Errorf("failed constructing worker pool label requirement: %w", err)
+	}
+
+	nodeList := &corev1.NodeList{}
+	if err := realClient.List(ctx, nodeList, client.MatchingLabelsSelector{Selector: labels.NewSelector().Add(*requirement)}); err != nil {
+		return fmt.Errorf("failed listing worker Nodes: %w", err)
+	}
+
+	var annotatedNodeNames []string
+	for _, node := range nodeList.Items {
+		// Skip the control plane Node - it was just restored and its kubelet cache is already fresh. Only surviving
+		// worker Nodes carry a stale cache.
+		if node.Name == b.HostName {
+			continue
+		}
+		if _, ok := node.Labels[v1beta1constants.LabelNodeRoleControlPlane]; ok {
+			continue
+		}
+
+		b.Logger.Info("Annotating worker Node to trigger a kubelet restart", "node", client.ObjectKeyFromObject(&node))
+		patch := client.MergeFrom(node.DeepCopy())
+		metav1.SetMetaDataAnnotation(&node.ObjectMeta, annotationRestartSystemdServices, v1beta1constants.OperatingSystemConfigUnitNameKubeletService)
+		if err := realClient.Patch(ctx, &node, patch); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed annotating Node %s to restart kubelet: %w", client.ObjectKeyFromObject(&node), err)
+		}
+		annotatedNodeNames = append(annotatedNodeNames, node.Name)
+	}
+
+	if len(annotatedNodeNames) == 0 {
+		return nil
+	}
+
+	b.Logger.Info("Waiting until gardener-node-agent removed the kubelet restart annotation on worker Nodes", "nodes", annotatedNodeNames)
+	return retry.UntilTimeout(ctx, 2*time.Second, 5*time.Minute, func(ctx context.Context) (bool, error) {
+		var pending []string
+		for _, name := range annotatedNodeNames {
+			node := &corev1.Node{}
+			if err := realClient.Get(ctx, client.ObjectKey{Name: name}, node); err != nil {
+				return retry.MinorError(fmt.Errorf("failed getting Node %s: %w", name, err))
+			}
+			if _, ok := node.Annotations[annotationRestartSystemdServices]; ok {
+				pending = append(pending, name)
+			}
+		}
+
+		if len(pending) > 0 {
+			return retry.MinorError(fmt.Errorf("kubelet restart annotation still present on worker Nodes %v", pending))
+		}
+		return retry.Ok()
+	})
 }

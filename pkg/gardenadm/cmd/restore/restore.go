@@ -105,6 +105,14 @@ func run(ctx context.Context, opts *Options) error {
 		return err
 	}
 
+	// Surviving worker Nodes keep a stale kubelet cache from the prior cluster. After the control plane is restored,
+	// the API server's Node authorizer graph has no edge for those stale Pods, so kubelet status syncs are denied and
+	// the workers never converge. Restart their kubelets to rebuild the cache from the restored API server. This runs
+	// after the restore flow so the restart happens against the fully restored control plane.
+	if err := b.RestartKubeletOnWorkerNodes(ctx, b.SeedClientSet.Client()); err != nil {
+		return fmt.Errorf("failed restarting kubelet on surviving worker Nodes: %w", err)
+	}
+
 	if err := b.ScaleUpGardenlet(ctx, b.SeedClientSet.Client()); err != nil {
 		return fmt.Errorf("failed scaling gardenlet back up after restore: %w", err)
 	}

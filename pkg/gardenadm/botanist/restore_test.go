@@ -5,6 +5,8 @@
 package botanist
 
 import (
+	"context"
+
 	druidcorev1alpha1 "github.com/gardener/etcd-druid/api/core/v1alpha1"
 	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
@@ -16,8 +18,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	fakeclient "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/gardener/gardener/pkg/api/indexer"
+	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	resourcesv1alpha1 "github.com/gardener/gardener/pkg/apis/resources/v1alpha1"
 	"github.com/gardener/gardener/pkg/client/kubernetes"
 	"github.com/gardener/gardener/pkg/gardenlet/operation"
@@ -404,6 +408,71 @@ var _ = Describe("Restore", func() {
 			Expect(b.DeleteStaleEtcdMemberLeases(ctx, etcdClient)).To(Succeed())
 
 			Expect(etcdClient.Get(ctx, client.ObjectKeyFromObject(otherLease), &coordinationv1.Lease{})).To(Succeed())
+		})
+	})
+
+	Describe("#RestartKubeletOnWorkerNodes", func() {
+		const controlPlaneHostName = "control-plane-node"
+
+		var (
+			workerNode = func(name string) *corev1.Node {
+				return &corev1.Node{ObjectMeta: metav1.ObjectMeta{
+					Name:   name,
+					Labels: map[string]string{v1beta1constants.LabelWorkerPool: "worker"},
+				}}
+			}
+			annotationPresent = func(ctx SpecContext, c client.Client, name string) bool {
+				node := &corev1.Node{}
+				ExpectWithOffset(1, c.Get(ctx, client.ObjectKey{Name: name}, node)).To(Succeed())
+				_, ok := node.Annotations["worker.gardener.cloud/restart-systemd-services"]
+				return ok
+			}
+
+			// nodeAgentClient simulates the gardener-node-agent: the first time a Node carrying the restart annotation
+			// is read, the annotation is stripped, so the wait loop in RestartKubeletOnWorkerNodes observes the removal
+			// and returns. The build-up client must be a WithWatch (fake client) so it satisfies interceptor.NewClient.
+			nodeAgentClient = func(base client.WithWatch) client.Client {
+				return interceptor.NewClient(base, interceptor.Funcs{
+					Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if err := cl.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						if node, ok := obj.(*corev1.Node); ok {
+							if _, annotated := node.Annotations["worker.gardener.cloud/restart-systemd-services"]; annotated {
+								delete(node.Annotations, "worker.gardener.cloud/restart-systemd-services")
+								return cl.Update(ctx, node)
+							}
+						}
+						return nil
+					},
+				})
+			}
+
+			fakeWithWatch *fakeclient.ClientBuilder
+		)
+
+		BeforeEach(func() {
+			b.HostName = controlPlaneHostName
+			fakeWithWatch = fakeclient.NewClientBuilder().WithScheme(kubernetes.SeedScheme)
+		})
+
+		It("should succeed when there are no worker Nodes", func(ctx SpecContext) {
+			Expect(b.RestartKubeletOnWorkerNodes(ctx, fakeWithWatch.Build())).To(Succeed())
+		})
+
+		It("should skip the control plane Node and converge once the node-agent clears the annotation", func(ctx SpecContext) {
+			cpNode := workerNode(controlPlaneHostName)
+			cpNode.Labels[v1beta1constants.LabelNodeRoleControlPlane] = ""
+
+			base := fakeWithWatch.WithObjects(workerNode("worker-1"), workerNode("worker-2"), cpNode).Build()
+
+			Expect(b.RestartKubeletOnWorkerNodes(ctx, nodeAgentClient(base))).To(Succeed())
+
+			// The control plane Node must never have been annotated; the workers' annotations were cleared by the
+			// node-agent-simulating client, which is what let the wait loop return.
+			Expect(annotationPresent(ctx, base, controlPlaneHostName)).To(BeFalse())
+			Expect(annotationPresent(ctx, base, "worker-1")).To(BeFalse())
+			Expect(annotationPresent(ctx, base, "worker-2")).To(BeFalse())
 		})
 	})
 })
