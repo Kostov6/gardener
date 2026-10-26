@@ -163,7 +163,8 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 		)
 		reconcileControlPlane = g.AddGroup(
 			b.ReconcileControlPlaneTaskGroup(false).
-				WithDependencies(gardenadmbotanist.TaskGroupReconcileExtensionControllers),
+				WithDependencies(gardenadmbotanist.TaskGroupReconcileExtensionControllers).
+				SkipIf(opts.Initless),
 		)
 		syncPointBootstrapped = flow.NewTaskIDs(
 			reconcileNetworkPolicies,
@@ -185,7 +186,7 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 			// reports the pending provisioning as an error in the status, so a single Deploy+Wait hits the severe-error
 			// threshold long before the load balancer is ready.
 			Fn:           flow.TaskFn(b.DeploySelfHostedShootExposure).RetryUntilTimeout(5*time.Second, 15*time.Minute),
-			SkipIf:       !b.Shoot.HasExtensionExposure(),
+			SkipIf:       !b.Shoot.HasExtensionExposure() || opts.Initless,
 			Dependencies: flow.NewTaskIDs(syncPointBootstrapped),
 		})
 		_ = g.Add(flow.Task{
@@ -195,33 +196,34 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 			// long enough that the first Restore+Wait hits the severe-error threshold before the controller observes
 			// the new generation.
 			Fn:           flow.TaskFn(b.RestoreExternalDNSRecord).RetryUntilTimeout(5*time.Second, 5*time.Minute),
-			SkipIf:       !b.Shoot.HasManagedInfrastructure(),
+			SkipIf:       !b.Shoot.HasManagedInfrastructure() || opts.Initless,
 			Dependencies: flow.NewTaskIDs(syncPointBootstrapped, deploySelfHostedShootExposure),
 		})
 		reconcileBackupBucket = g.Add(flow.Task{
 			Name:         "Deploying BackupBucket for ETCD data",
 			Fn:           b.ReconcileBackupBucket,
-			SkipIf:       !allowBackup || opts.UseBootstrapEtcd,
+			SkipIf:       !allowBackup || opts.UseBootstrapEtcd || opts.Initless,
 			Dependencies: flow.NewTaskIDs(syncPointBootstrapped),
 		})
 		reconcileBackupEntry = g.Add(flow.Task{
 			Name:         "Deploying BackupEntry for ETCD data",
 			Fn:           b.ReconcileBackupEntry,
-			SkipIf:       !allowBackup || opts.UseBootstrapEtcd,
+			SkipIf:       !allowBackup || opts.UseBootstrapEtcd || opts.Initless,
 			Dependencies: flow.NewTaskIDs(reconcileBackupBucket),
 		})
 
 		_ = g.AddGroup(
 			b.ReconcileETCDsTaskGroup(shootIsGarden, false, false).
 				WithDependencies(syncPointBootstrapped, reconcileBackupEntry).
-				SkipIf(opts.UseBootstrapEtcd),
+				SkipIf(opts.UseBootstrapEtcd || opts.Initless),
 		)
-		reconcileStaticControlPlanePods = g.AddGroup(b.ReconcileStaticControlPlanePodsTaskGroup(opts.UseBootstrapEtcd))
+		reconcileStaticControlPlanePods = g.AddGroup(b.ReconcileStaticControlPlanePodsTaskGroup(opts.UseBootstrapEtcd).
+							SkipIf(opts.Initless))
 
 		_ = g.Add(flow.Task{
 			Name:         "Finalizing ETCD bootstrap transition (cleanup bootstrap ETCD left-overs)",
 			Fn:           b.FinalizeEtcdBootstrapTransition,
-			SkipIf:       opts.UseBootstrapEtcd,
+			SkipIf:       opts.UseBootstrapEtcd || opts.Initless,
 			Dependencies: flow.NewTaskIDs(reconcileStaticControlPlanePods),
 		})
 		// A lot of health checks rely on the kube-controller-manager being active. It might take some time after the
@@ -232,6 +234,7 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 				b.Shoot.Components.ControlPlane.KubeControllerManager.SetShootClient(b.SeedClientSet.Client())
 				return b.Shoot.Components.ControlPlane.KubeControllerManager.WaitForControllerToBeActive(ctx)
 			}).RetryUntilTimeout(time.Second, 5*time.Minute),
+			SkipIf:       opts.Initless,
 			Dependencies: flow.NewTaskIDs(reconcileStaticControlPlanePods),
 		})
 		// During the migration from the bootstrap etcds to the druid-managed etcds, components serving webhooks might be
@@ -246,16 +249,19 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 				),
 				b.WaitUntilExtensionControllerInstallationsHealthy,
 			).RetryUntilTimeout(time.Second, 5*time.Minute),
+			SkipIf:       opts.Initless,
 			Dependencies: flow.NewTaskIDs(waitUntilKubeControllerManagerIsActive),
 		})
 
 		_ = g.AddGroup(
 			b.ReconcileMachineControllerManagerTaskGroup().
-				WithDependencies(waitUntilWebhookComponentsReady),
+				WithDependencies(waitUntilWebhookComponentsReady).
+				SkipIf(opts.Initless),
 		)
 		reconcileWorker = g.AddGroup(
 			b.ReconcileWorkerTaskGroup(false).
-				WithDependencies(syncPointBootstrapped),
+				WithDependencies(syncPointBootstrapped).
+				SkipIf(opts.Initless),
 		)
 
 		// We need to deploy the worker before activating the node-agent-authorizer. Without the machine objects,
@@ -264,11 +270,13 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 		finalizeGardenerNodeAgentBootstrapping = g.Add(flow.Task{
 			Name:         "Finalizing gardener-node-agent bootstrapping (remove cluster-admin access, activate node-agent authorizer)",
 			Fn:           b.FinalizeGardenerNodeAgentBootstrapping,
+			SkipIf:       opts.Initless,
 			Dependencies: flow.NewTaskIDs(reconcileWorker),
 		})
 		waitUntilGardenerNodeAgentLeaseIsRenewed = g.Add(flow.Task{
 			Name:         "Waiting until gardener-node-agent lease is renewed",
 			Fn:           b.WaitUntilGardenerNodeAgentLeaseIsRenewed,
+			SkipIf:       opts.Initless,
 			Dependencies: flow.NewTaskIDs(finalizeGardenerNodeAgentBootstrapping),
 		})
 
@@ -279,13 +287,13 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 		taintControlPlaneNodeForCloudProviderInitialization = g.Add(flow.Task{
 			Name:         "Tainting control plane node so that cloud-controller-manager initializes it",
 			Fn:           b.TaintControlPlaneNodeForCloudProviderInitialization,
-			SkipIf:       !b.Shoot.HasManagedInfrastructure(),
+			SkipIf:       !b.Shoot.HasManagedInfrastructure() || opts.Initless,
 			Dependencies: flow.NewTaskIDs(reconcileSystemComponents, reconcileControlPlane, waitUntilGardenerNodeAgentLeaseIsRenewed),
 		})
 		_ = g.Add(flow.Task{
 			Name:         "Waiting until control plane node is initialized by cloud-controller-manager",
 			Fn:           flow.TaskFn(b.WaitUntilControlPlaneNodeIsInitializedByCloudProvider).RetryUntilTimeout(5*time.Second, 5*time.Minute),
-			SkipIf:       !b.Shoot.HasManagedInfrastructure(),
+			SkipIf:       !b.Shoot.HasManagedInfrastructure() || opts.Initless,
 			Dependencies: flow.NewTaskIDs(taintControlPlaneNodeForCloudProviderInitialization),
 		})
 	)
@@ -295,6 +303,13 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 		ProgressReporter: flow.NewCommandLineProgressReporter(opts.ErrOut),
 	}); err != nil {
 		return flow.Errors(err)
+	}
+
+	// On an initless run (e.g. `gardenadm restore --initless`) the flow stopped at the bootstrap sync point and did not
+	// complete the control-plane reconcile, so the `gardenadm init` success banner (with its join/connect instructions)
+	// would be misleading. Skip it; the caller is responsible for any restore-specific messaging.
+	if opts.Initless {
+		return nil
 	}
 
 	fmt.Fprintf(opts.Out, `

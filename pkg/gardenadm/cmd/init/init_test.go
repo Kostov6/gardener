@@ -35,4 +35,12 @@ var _ = Describe("Init", func() {
 			Expect(command.Args(command, []string{"foo"})).To(HaveOccurred())
 		})
 	})
+
+	Describe("flags", func() {
+		It("should register the --initless flag defaulting to false", func() {
+			flag := command.Flags().Lookup("initless")
+			Expect(flag).NotTo(BeNil(), "expected an --initless flag to be registered")
+			Expect(flag.DefValue).To(Equal("false"))
+		})
+	})
 })
