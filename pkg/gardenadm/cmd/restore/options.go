@@ -40,6 +40,11 @@ type Options struct {
 	// etcd-druid takeover and the remaining control-plane reconcile are skipped. The restored control plane is then
 	// expected to reconcile itself back to health.
 	Initless bool
+	// MinimalBootstrap (experimental) narrows the Initless scope: it still deploys the bootstrap (host-network,
+	// control-plane-pinned) gardener-resource-manager and extensions, but additionally skips the pod-network
+	// redeployment, network policies and system components, leaving the restored control plane's own reconcile to
+	// deploy them. Only meaningful with Initless.
+	MinimalBootstrap bool
 }
 
 // ParseArgs parses the arguments to the options.
@@ -94,4 +99,5 @@ func (o *Options) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.PriorNodeName, "prior-node-name", "", "The name of the prior control plane node. Required in order to cleanup stale resources.")
 	fs.StringVarP(&o.Zone, "zone", "z", "", "Availability zone of the new machine where the prior node is being restored to. Required if the control plane worker pool in the Shoot has multiple zones configured. Optional if exactly one zone is configured (applied automatically). Must not be set if no zones are configured.")
 	fs.BoolVar(&o.Initless, "initless", false, "If set, the restore stops after the bootstrap sync point: the restored control plane is brought up on the bootstrap etcd (seeded from the snapshot) with gardener-node-agent, gardener-resource-manager, the extensions and the system components, but the etcd-druid takeover and the remaining control-plane reconcile are skipped. The restored control plane is then expected to reconcile itself back to health.")
+	fs.BoolVar(&o.MinimalBootstrap, "minimal-bootstrap", false, "(experimental) Only meaningful with --initless. Still deploys the bootstrap (host-network, control-plane-pinned) gardener-resource-manager and extensions, but additionally skips the pod-network redeployment, network policies and system components, leaving the restored control plane to reconcile them. Used to experiment with faster restores.")
 }

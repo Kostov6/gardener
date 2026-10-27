@@ -38,4 +38,7 @@ make gind-up GARDENADM_INIT_FLAGS="--log-level=debug" SCENARIO=join
 make kind-up
 make gardenadm-up SCENARIO=connect-kind
 
+# Experimental: drive the restore spec down the --minimal-bootstrap path.
+export GARDENADM_MINIMAL_BOOTSTRAP=true
+
 make test-e2e-local-gardenadm-unmanaged-infra-restore

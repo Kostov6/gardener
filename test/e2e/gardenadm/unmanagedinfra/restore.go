@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -215,17 +216,26 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 		It("should restore the control plane node", func(ctx SpecContext) {
 			Expect(backupDataPathOnNode).NotTo(BeEmpty(), "backup data must have been copied onto the node")
 
-			By("Run gardenadm restore")
-			stdOut, _, err := RunInMachine(ctx, 0, "gardenadm", "restore",
+			restoreArgs := []string{
 				"-d", configDirOnNode,
-				"--prior-node-name="+machineContainerName(0),
-				"--backup-data-path="+backupDataPathOnNode,
+				"--prior-node-name=" + machineContainerName(0),
+				"--backup-data-path=" + backupDataPathOnNode,
 				// Initless restore: bring the restored control plane up on the bootstrap etcd (seeded from the
 				// snapshot) and stop at the bootstrap sync point. The etcd-druid takeover and the remaining
 				// control-plane reconcile are skipped; the restored control plane reconciles itself back to health.
 				"--initless",
-				"--log-level=debug",
-			)
+			}
+			// Experimental: when GARDENADM_MINIMAL_BOOTSTRAP is set, additionally skip deploying
+			// gardener-resource-manager, the extensions, the network policies and the system components, stopping right
+			// after gardener-node-agent activation+CSR. The restored control plane reconciles all of those itself. The
+			// default (unset) keeps the proven plain-initless behaviour so CI stays green.
+			if minimalBootstrap, _ := strconv.ParseBool(os.Getenv("GARDENADM_MINIMAL_BOOTSTRAP")); minimalBootstrap {
+				restoreArgs = append(restoreArgs, "--minimal-bootstrap")
+			}
+			restoreArgs = append(restoreArgs, "--log-level=debug")
+
+			By("Run gardenadm restore")
+			stdOut, _, err := RunInMachine(ctx, 0, append([]string{"gardenadm", "restore"}, restoreArgs...)...)
 			Expect(err).NotTo(HaveOccurred())
 			log.Info("gardenadm restore finished", "output", string(stdOut.Contents()))
 		}, SpecTimeout(10*time.Minute))

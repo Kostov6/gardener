@@ -132,7 +132,8 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 		_                             = g.AddGroup(b.ReconcileSystemResourcesTaskGroup())
 		reconcileExtensionControllers = g.AddGroup(b.ReconcileExtensionControllersTaskGroup(podNetworkAvailable).
 						WithDependencies(waitUntilControlPlaneNodeLabeled))
-		reconcileNetworkPolicies = g.AddGroup(b.ReconcileNetworkPoliciesTaskGroup())
+		reconcileNetworkPolicies = g.AddGroup(b.ReconcileNetworkPoliciesTaskGroup().
+						SkipIf(opts.MinimalBootstrap))
 		_                        = g.AddGroup(
 			b.ReconcileInfrastructureTaskGroup(false).
 				WithDependencies(gardenadmbotanist.TaskGroupReconcileExtensionControllers),
@@ -140,26 +141,27 @@ func RunInitFlow(ctx context.Context, b *gardenadmbotanist.GardenadmBotanist, op
 		_                         = g.AddGroup(b.ReconcileShootNamespacesTaskGroup(false))
 		reconcileSystemComponents = g.AddGroup(
 			b.ReconcileSystemComponentsTaskGroup(kubeProxyEnabled, false).
-				WithDependencies(gardenadmbotanist.TaskGroupReconcileNetworkPolicies),
+				WithDependencies(gardenadmbotanist.TaskGroupReconcileNetworkPolicies).
+				SkipIf(opts.MinimalBootstrap),
 		)
 
 		reconcileRuntimeGardenerResourceManagerInPodNetwork = g.AddGroup(
 			b.ReconcileRuntimeGardenerResourceManagerTaskGroup(true, shootIsGarden, false).
 				WithID(botanist.TaskGroupReconcileRuntimeGardenerResourceManager + "InPodNetwork").
 				WithDependencies(reconcileSystemComponents).
-				SkipIf(podNetworkAvailable || opts.UseHostNetwork),
+				SkipIf(podNetworkAvailable || opts.UseHostNetwork || opts.MinimalBootstrap),
 		)
 		reconcileGardenerResourceManagerInPodNetwork = g.AddGroup(
 			b.ReconcileGardenerResourceManagerTaskGroup(true, false).
 				WithID(botanist.TaskGroupReconcileGardenerResourceManager + "InPodNetwork").
 				WithDependencies(reconcileSystemComponents).
-				SkipIf(podNetworkAvailable || opts.UseHostNetwork),
+				SkipIf(podNetworkAvailable || opts.UseHostNetwork || opts.MinimalBootstrap),
 		)
 		reconcileExtensionControllersInPodNetwork = g.AddGroup(
 			b.ReconcileExtensionControllersTaskGroup(true).
 				WithID(gardenadmbotanist.TaskGroupReconcileExtensionControllers + "InPodNetwork").
 				WithDependencies(reconcileGardenerResourceManagerInPodNetwork).
-				SkipIf(podNetworkAvailable || opts.UseHostNetwork),
+				SkipIf(podNetworkAvailable || opts.UseHostNetwork || opts.MinimalBootstrap),
 		)
 		reconcileControlPlane = g.AddGroup(
 			b.ReconcileControlPlaneTaskGroup(false).

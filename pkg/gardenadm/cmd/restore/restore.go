@@ -70,6 +70,7 @@ func run(ctx context.Context, opts *Options) error {
 		// the remaining control-plane reconcile. The restored control plane keeps running on the bootstrap etcd
 		// (seeded from the snapshot) and is expected to reconcile itself back to health.
 		Initless: opts.Initless,
+		MinimalBootstrap: opts.MinimalBootstrap,
 	}
 
 	// Track restore progress with a marker file so that a failed restore can be retried. The gardenlet deployment
