@@ -24,15 +24,6 @@ set -o errexit
 #   ( make kind-down )
 # " EXIT
 
-# The restore e2e test requires the 'worker' pool to not run system components until
-# https://github.com/gardener/gardener/issues/15951 is fixed. Temporarily disable it here; the EXIT
-# trap reverts the file. Mutating this tracked file in place is safe because each Prow job runs in its
-# own isolated clonerefs checkout.
-#
-# TODO(ialidzhikov): Remove once https://github.com/gardener/gardener/issues/15951 is resolved.
-yq -i '(.spec.provider.workers[] | select(.name == "worker").systemComponents.allow) = false' \
-  dev-setup/gardenadm/resources/base/shoot.yaml
-
 make gind-up GARDENADM_INIT_FLAGS="--log-level=debug" SCENARIO=join
 
 make kind-up
