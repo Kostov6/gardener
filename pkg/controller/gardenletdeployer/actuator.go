@@ -721,6 +721,15 @@ func PrepareGardenletChartValues(
 
 	shoot, ok := obj.(*gardencorev1beta1.Shoot)
 	if !ok {
+		// Not the `gardenadm connect` path (obj is a *Gardenlet during gardenlet self-upgrade). The self-upgrade
+		// controller re-renders the gardenlet Deployment from the Gardenlet resource on every reconcile, so we must
+		// re-add the control-plane-Node pin here as well; otherwise it would be stripped on the first self-upgrade. The
+		// Gardenlet resource has no NodeSelector field to persist it, hence it is re-derived from the object identity:
+		// self-hosted shoot gardenlets carry the ResourcePrefixSelfHostedShoot name prefix.
+		if gardenlet, isGardenlet := obj.(*seedmanagementv1alpha1.Gardenlet); isGardenlet &&
+			strings.HasPrefix(gardenlet.Name, gardenletutils.ResourcePrefixSelfHostedShoot) {
+			return pinGardenletToControlPlaneNode(values)
+		}
 		return values, nil
 	}
 
@@ -739,11 +748,26 @@ func PrepareGardenletChartValues(
 	if err != nil {
 		return nil, fmt.Errorf("failed setting self-upgrade values for self-hosted shoot: %w", err)
 	}
-	return utils.SetToValuesMap(values, map[string]any{
+
+	return pinGardenletToControlPlaneNode(values)
+}
+
+// pinGardenletToControlPlaneNode adds a control-plane toleration and the matching nodeSelector to the gardenlet chart
+// values so the self-hosted shoot gardenlet schedules onto the control-plane Node. It stays co-located with the bootstrap
+// control plane and does not land on a worker Node, where it would race the gardenadm init/restore flow over the
+// extension/gardener-resource-manager placement. Applied both on the initial `gardenadm connect` deploy and on every
+// gardenlet self-upgrade reconcile (which re-renders the Deployment), so the pin is never stripped.
+func pinGardenletToControlPlaneNode(values map[string]any) (map[string]any, error) {
+	values, err := utils.SetToValuesMap(values, map[string]any{
 		"key":      "node-role.kubernetes.io/control-plane",
 		"operator": "Exists",
 		"effect":   "NoSchedule",
 	}, "tolerations", 0)
+	if err != nil {
+		return nil, fmt.Errorf("failed setting control plane toleration for self-hosted shoot: %w", err)
+	}
+
+	return utils.SetToValuesMap(values, "", "nodeSelector", v1beta1constants.LabelNodeRoleControlPlane)
 }
 
 // ensureGardenletEnvironment sets the KUBERNETES_SERVICE_HOST to the provided domain.
