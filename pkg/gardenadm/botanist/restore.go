@@ -25,6 +25,7 @@ import (
 	v1beta1constants "github.com/gardener/gardener/pkg/apis/core/v1beta1/constants"
 	resourcesv1alpha1 "github.com/gardener/gardener/pkg/apis/resources/v1alpha1"
 	"github.com/gardener/gardener/pkg/component/etcd/etcd"
+	ctrlinstutils "github.com/gardener/gardener/pkg/gardenlet/controller/controllerinstallation/utils"
 	"github.com/gardener/gardener/pkg/gardenlet/operation/botanist"
 	"github.com/gardener/gardener/pkg/utils/flow"
 	kubernetesutils "github.com/gardener/gardener/pkg/utils/kubernetes"
@@ -174,6 +175,38 @@ func (b *GardenadmBotanist) DeleteStaleEtcdMemberLeases(ctx context.Context, rea
 			b.Logger.Info("Clearing stale Etcd status members", "etcd", client.ObjectKeyFromObject(&etcd))
 			if err := realClient.Status().Patch(ctx, &etcd, patch); err != nil {
 				return fmt.Errorf("failed clearing status members of Etcd %s: %w", client.ObjectKeyFromObject(&etcd), err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// DeleteStaleExtensionManagedResources deletes the extension ManagedResources (and their backing Secrets) restored from
+// the ETCD snapshot, i.e. those managed by a ControllerInstallation (identified via the controllerinstallation-name
+// label). The restored Secrets carry the pod-network (non-bootstrap) extension manifests, so the gardener-resource-manager
+// reconciler would otherwise revert the bootstrap (host-network, control-plane-Node-pinned) extension Deployments that
+// `gardenadm restore` renders. Deleting them lets the init flow's extension reconcile recreate them in bootstrap mode;
+// the self-hosted shoot's gardenlet reconcile re-applies the pod-network variant later. No-op when nothing exists.
+func (b *GardenadmBotanist) DeleteStaleExtensionManagedResources(ctx context.Context, realClient client.Client) error {
+	managedResourceList := &resourcesv1alpha1.ManagedResourceList{}
+	if err := realClient.List(ctx, managedResourceList,
+		client.InNamespace(b.Shoot.ControlPlaneNamespace),
+		client.HasLabels{ctrlinstutils.LabelKeyControllerInstallationName},
+	); err != nil {
+		return fmt.Errorf("failed listing extension ManagedResources: %w", err)
+	}
+
+	for _, managedResource := range managedResourceList.Items {
+		b.Logger.Info("Deleting stale extension ManagedResource", "managedResource", client.ObjectKeyFromObject(&managedResource))
+		if err := realClient.Delete(ctx, &managedResource); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("failed deleting extension ManagedResource %s: %w", client.ObjectKeyFromObject(&managedResource), err)
+		}
+
+		for _, secretRef := range managedResource.Spec.SecretRefs {
+			secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: secretRef.Name, Namespace: managedResource.Namespace}}
+			if err := realClient.Delete(ctx, secret); client.IgnoreNotFound(err) != nil {
+				return fmt.Errorf("failed deleting extension ManagedResource Secret %s: %w", client.ObjectKeyFromObject(secret), err)
 			}
 		}
 	}

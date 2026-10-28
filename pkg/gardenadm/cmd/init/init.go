@@ -451,7 +451,7 @@ func BootstrapControlPlane(ctx context.Context, opts *Options, backupDataPath, p
 		// b.IsRestore is false even on an init retry) and when a kubeconfig already exists locally (a retried restore,
 		// where the OperatingSystemConfig Secret was not recomputed). ScaleDownGardenlet is intentionally not part of
 		// this group — it must run on every restore invocation, including retries.
-		cleanUpStaleRestoredResources = g.AddGroup(b.CleanUpStaleRestoredResourcesTaskGroup(&clientSet, priorNodeName).
+		cleanUpStaleRestoredResources = g.AddGroup(b.CleanUpStaleRestoredResourcesTaskGroup(&clientSet, priorNodeName, opts.MinimalBootstrap).
 						WithDependencies(initializeClientSet).
 						SkipIf(kubeconfigFileExists || !b.IsRestore))
 		// Scale down gardenlet on every restore invocation (including retries where kubeconfigFileExists=true) so

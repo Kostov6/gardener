@@ -21,7 +21,7 @@ const TaskGroupCleanUpStaleRestoredResources flow.TaskID = "TaskGroupCleanUpStal
 //
 // clientSet is a pointer because the control plane client set is not yet initialized while the graph is being built; the
 // tasks dereference it only from within their Fn (i.e. at flow run time), after the connection has been established.
-func (b *GardenadmBotanist) CleanUpStaleRestoredResourcesTaskGroup(clientSet *kubernetes.Interface, priorNodeName string) flow.TaskGroup {
+func (b *GardenadmBotanist) CleanUpStaleRestoredResourcesTaskGroup(clientSet *kubernetes.Interface, priorNodeName string, minimalBootstrap bool) flow.TaskGroup {
 	g := flow.NewTaskGroup(TaskGroupCleanUpStaleRestoredResources)
 
 	finalizeGNAManagedResource := g.Add(flow.Task{
@@ -57,6 +57,17 @@ func (b *GardenadmBotanist) CleanUpStaleRestoredResourcesTaskGroup(clientSet *ku
 		Fn: func(ctx context.Context) error {
 			return b.DeleteStaleEtcdMemberLeases(ctx, (*clientSet).Client())
 		},
+	})
+	// In minimal-bootstrap restore, delete the restored extension ManagedResources so their pod-network
+	// (non-bootstrap) manifests don't make gardener-resource-manager revert the bootstrap (control-plane-Node-pinned)
+	// extension Deployments. The init flow recreates them in bootstrap mode; gardenlet re-applies the pod-network
+	// variant later.
+	_ = g.Add(flow.Task{
+		Name: "Deleting stale extension ManagedResources",
+		Fn: func(ctx context.Context) error {
+			return b.DeleteStaleExtensionManagedResources(ctx, (*clientSet).Client())
+		},
+		SkipIf: !minimalBootstrap,
 	})
 
 	return g
