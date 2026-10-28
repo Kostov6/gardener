@@ -269,7 +269,24 @@ func (b *GardenadmBotanist) ScaleUpGardenlet(ctx context.Context, realClient cli
 	}
 
 	b.Logger.Info("Waiting until gardenlet Deployment is available", "deployment", gardenletKey)
-	if err := kubernetesutils.WaitUntilDeploymentScaledToDesiredReplicas(ctx, realClient, gardenletKey, replicas); err != nil {
+	// HACK(dirty): the nodeSelector pin confines gardenlet to the control-plane Node, which during restore may still
+	// be bootstrapping (NotReady, untolerated startup taints) for several minutes. kubernetesutils.
+	// WaitUntilDeploymentScaledToDesiredReplicas caps its own wait at a shared 300s, which can expire while the pods
+	// are still Pending. Use a local wait with a longer timeout until the proper fix (wait for the control-plane Node
+	// to become Ready first) lands.
+	if err := retry.UntilTimeout(ctx, 5*time.Second, 15*time.Minute, func(ctx context.Context) (bool, error) {
+		deployment := &appsv1.Deployment{}
+		if err := realClient.Get(ctx, gardenletKey, deployment); err != nil {
+			return retry.SevereError(err)
+		}
+		if deployment.Generation != deployment.Status.ObservedGeneration {
+			return retry.MinorError(fmt.Errorf("gardenlet Deployment not observed at latest generation (%d/%d)", deployment.Status.ObservedGeneration, deployment.Generation))
+		}
+		if deployment.Status.Replicas == replicas && deployment.Status.AvailableReplicas == replicas {
+			return retry.Ok()
+		}
+		return retry.MinorError(fmt.Errorf("gardenlet Deployment currently has %d available replicas, desired %d", deployment.Status.AvailableReplicas, replicas))
+	}); err != nil {
 		return fmt.Errorf("failed waiting for gardenlet Deployment to become available: %w", err)
 	}
 
