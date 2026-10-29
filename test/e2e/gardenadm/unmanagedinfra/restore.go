@@ -7,8 +7,8 @@ package unmanagedinfra
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +16,6 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/onsi/gomega/gbytes"
-	"github.com/onsi/gomega/gexec"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,6 +29,10 @@ import (
 	"github.com/gardener/gardener/test/e2e/gardenadm"
 )
 
+// machineAddressRegexp matches the envoy upstream address line pointing at any gind machine, so the different-node
+// disaster spec can repoint the apiserver load balancer from the lost control plane node to the restore node.
+var machineAddressRegexp = regexp.MustCompile(`address: gind-machine-[0-9]+`)
+
 var _ = Describe("gardenadm unmanaged infrastructure control plane restoration test", Label("gardenadm", "unmanaged-infra", "restore"), func() {
 	Describe("Single-node control plane", Ordered, Label("single"), func() {
 		var (
@@ -41,6 +44,17 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 			shootNamespace        = "garden"
 			shootName             = "root"
 			controlPlaneNamespace = "kube-system"
+
+			// Different-node restore: the control plane is restored onto a fresh surviving machine (machine-3) while
+			// the prior control plane machine (machine-0) is destroyed and NOT recreated. priorOrdinal is passed as
+			// --prior-node-name so restore cleans up after the lost node; restoreOrdinal is where 'gardenadm restore'
+			// and the preceding discover/copy steps run.
+			priorOrdinal   = 0
+			restoreOrdinal = 3
+
+			// originalEnvoyConfig holds the apiserver load balancer config before it is repointed to the restore
+			// machine, so it can be restored in the AfterAll (working-tree hygiene; the LB is not restarted on revert).
+			originalEnvoyConfig []byte
 
 			// gardenKubeconfigPathOnNode is where that kubeconfig is placed on the node for 'gardenadm discover existing'.
 			gardenKubeconfigPathOnNode = "/virtual-garden-kubeconfig"
@@ -132,35 +146,47 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 			}).Should(Succeed())
 		}, SpecTimeout(time.Minute))
 
-		It("should simulate a disaster by destroying the control plane node", func(ctx SpecContext) {
-			// Stopping and removing the container with its volumes destroys the etcd data. The container is then
-			// recreated (without running gardenadm), leaving the cluster broken until 'gardenadm restore' recovers it.
+		It("should simulate a disaster by destroying the control plane node and repointing the load balancer", func(ctx SpecContext) {
+			// Stopping and removing the container with its volumes destroys the etcd data. On the different-node
+			// scenario the control plane node is NOT recreated; the control plane is restored onto a different,
+			// surviving machine and the apiserver load balancer is repointed to it.
 			By("Stop and remove the control plane node container including its volumes")
-			_, _, err := dockerCommand(ctx, "stop", machineContainerName(0))
+			_, _, err := dockerCommand(ctx, "stop", machineContainerName(priorOrdinal))
 			Expect(err).NotTo(HaveOccurred())
-			_, _, err = dockerCommand(ctx, "rm", "--volumes", machineContainerName(0))
+			_, _, err = dockerCommand(ctx, "rm", "--volumes", machineContainerName(priorOrdinal))
 			Expect(err).NotTo(HaveOccurred())
 
-			By("Recreate the control plane node container")
-			cmd := exec.CommandContext(ctx, "make", "gind-up", "SCENARIO=machines") // #nosec G204 -- Used for e2e tests only.
-			cmd.Dir = filepath.Join("..", "..", "..")
-			cmd.Stdout = gexec.NewPrefixedWriter("[out] ", GinkgoWriter)
-			cmd.Stderr = gexec.NewPrefixedWriter("[err] ", GinkgoWriter)
-			Expect(cmd.Run()).To(Succeed())
+			By("Repoint the apiserver load balancer to the restore node")
+			envoyConfigPathOnHost := filepath.Join("..", "..", "..", "dev-setup", "gind", "envoy.yaml")
+			originalEnvoyConfig, err = os.ReadFile(envoyConfigPathOnHost) // #nosec G304 -- static file path.
+			Expect(err).NotTo(HaveOccurred())
+			rerouted := machineAddressRegexp.ReplaceAll(originalEnvoyConfig, []byte("address: "+machineContainerName(restoreOrdinal)))
+			Expect(os.WriteFile(envoyConfigPathOnHost, rerouted, 0600)).To(Succeed())
+			_, _, err = dockerCommand(ctx, "restart", "gind-apiserver-lb")
+			Expect(err).NotTo(HaveOccurred())
 		}, SpecTimeout(5*time.Minute))
 
+		AfterAll(func() {
+			// Revert the envoy config file in the working tree so the next run starts clean. The load balancer is
+			// intentionally NOT restarted here: the control plane now lives on the restore node, so live traffic must
+			// keep flowing there for the remaining specs.
+			if originalEnvoyConfig != nil {
+				Expect(os.WriteFile(filepath.Join("..", "..", "..", "dev-setup", "gind", "envoy.yaml"), originalEnvoyConfig, 0600)).To(Succeed())
+			}
+		})
+
 		It("should discover the Gardener configuration resources from the garden cluster", func(ctx SpecContext) {
-			// The virtual garden survives the node disaster, so we copy its kubeconfig onto the recreated node and run
+			// The virtual garden survives the node disaster, so we copy its kubeconfig onto the restore node and run
 			// 'gardenadm discover existing' to download the resources (Shoot, ShootState, BackupBucket, BackupEntry,
 			// CloudProfile, ...) that 'gardenadm restore' consumes.
-			By("Copy the virtual garden kubeconfig onto the recreated node")
-			_, _, err := dockerCommand(ctx, "cp", gardenadm.GardenClusterKubeconfigPathOnHost, machineContainerName(0)+":"+gardenKubeconfigPathOnNode)
+			By("Copy the virtual garden kubeconfig onto the restore node")
+			_, _, err := dockerCommand(ctx, "cp", gardenadm.GardenClusterKubeconfigPathOnHost, machineContainerName(restoreOrdinal)+":"+gardenKubeconfigPathOnNode)
 			Expect(err).NotTo(HaveOccurred())
 
 			By("Run gardenadm discover existing")
-			_, _, err = RunInMachine(ctx, 0, "mkdir", "-p", configDirOnNode)
+			_, _, err = RunInMachine(ctx, restoreOrdinal, "mkdir", "-p", configDirOnNode)
 			Expect(err).NotTo(HaveOccurred())
-			_, _, err = RunInMachine(ctx, 0, "gardenadm", "discover", "existing",
+			_, _, err = RunInMachine(ctx, restoreOrdinal, "gardenadm", "discover", "existing",
 				"--name", shootName,
 				"--namespace", shootNamespace,
 				"--kubeconfig", gardenKubeconfigPathOnNode,
@@ -169,11 +195,11 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 			Expect(err).NotTo(HaveOccurred())
 
 			By("Remove the self-hosted shoot lease that must not be restored")
-			_, _, err = RunInMachine(ctx, 0, "rm", "-f", configDirOnNode+"/lease-self-hosted-shoot-"+shootName+".yaml")
+			_, _, err = RunInMachine(ctx, restoreOrdinal, "rm", "-f", configDirOnNode+"/lease-self-hosted-shoot-"+shootName+".yaml")
 			Expect(err).NotTo(HaveOccurred())
 
 			By("Verify 'gardenadm discover existing' exported the resources needed for restore")
-			stdOut, _, err := RunInMachine(ctx, 0, "ls", configDirOnNode)
+			stdOut, _, err := RunInMachine(ctx, restoreOrdinal, "ls", configDirOnNode)
 			Expect(err).NotTo(HaveOccurred())
 			discoveredFiles := string(stdOut.Contents())
 			for _, kind := range []string{"backupbucket", "backupentry", "shoot", "shootstate"} {
@@ -181,7 +207,7 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 			}
 		}, SpecTimeout(2*time.Minute))
 
-		It("should copy the local etcd backup onto the recreated node", func(ctx SpecContext) {
+		It("should copy the local etcd backup onto the restore node", func(ctx SpecContext) {
 			// The etcd backup lives on the host's local disk. Locate the '.../etcd-main/v2' backup directory (excluding
 			// the garden bucket), copy the whole local-backupbuckets directory onto the node, and compute the on-node
 			// --backup-data-path that 'gardenadm restore' reads from.
@@ -201,8 +227,8 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 			Expect(backupDataPathOnHost).NotTo(BeEmpty(), "expected to find an etcd-main v2 backup directory under %s", localBackupBucketsOnHost)
 			log.Info("Found etcd backup data on host", "path", backupDataPathOnHost)
 
-			By("Copy the local backup buckets onto the recreated node")
-			_, _, err := dockerCommand(ctx, "cp", localBackupBucketsOnHost, machineContainerName(0)+":/local-backupbuckets")
+			By("Copy the local backup buckets onto the restore node")
+			_, _, err := dockerCommand(ctx, "cp", localBackupBucketsOnHost, machineContainerName(restoreOrdinal)+":/local-backupbuckets")
 			Expect(err).NotTo(HaveOccurred())
 
 			// Translate the host path to the on-node path: strip the leading "<...>/dev/" and root it at "/", so
@@ -218,7 +244,7 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 
 			restoreArgs := []string{
 				"-d", configDirOnNode,
-				"--prior-node-name=" + machineContainerName(0),
+				"--prior-node-name=" + machineContainerName(priorOrdinal),
 				"--backup-data-path=" + backupDataPathOnNode,
 				// Initless restore: bring the restored control plane up on the bootstrap etcd (seeded from the
 				// snapshot) and stop at the bootstrap sync point. The etcd-druid takeover and the remaining
@@ -235,7 +261,7 @@ var _ = Describe("gardenadm unmanaged infrastructure control plane restoration t
 			restoreArgs = append(restoreArgs, "--log-level=debug")
 
 			By("Run gardenadm restore")
-			stdOut, _, err := RunInMachine(ctx, 0, append([]string{"gardenadm", "restore"}, restoreArgs...)...)
+			stdOut, _, err := RunInMachine(ctx, restoreOrdinal, append([]string{"gardenadm", "restore"}, restoreArgs...)...)
 			Expect(err).NotTo(HaveOccurred())
 			log.Info("gardenadm restore finished", "output", string(stdOut.Contents()))
 		}, SpecTimeout(10*time.Minute))
