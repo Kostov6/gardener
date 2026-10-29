@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 
 	"github.com/go-logr/logr"
@@ -17,6 +19,7 @@ import (
 	gardenadmbotanist "github.com/gardener/gardener/pkg/gardenadm/botanist"
 	"github.com/gardener/gardener/pkg/gardenadm/cmd"
 	initcmd "github.com/gardener/gardener/pkg/gardenadm/cmd/init"
+	"github.com/gardener/gardener/pkg/gardenadm/staticpod"
 )
 
 // NewCommand creates a new cobra.Command.
@@ -97,6 +100,17 @@ func run(ctx context.Context, opts *Options) error {
 		return fmt.Errorf("failed to bootstrap control plane: %w", err)
 	}
 
+	// On the different-node scenario the control plane is restored onto a Node whose name differs from the prior
+	// (lost) control plane Node. The prior kube-apiserver's IP still lingers in the etcd master leases and would be
+	// advertised in the `default/kubernetes` EndpointSlice, breaking connectivity to the phantom address. Purge the
+	// stale master leases so the EndpointSlice is rebuilt with the restored Node's IP only. On the same-node scenario
+	// the restored kube-apiserver reuses the prior IP, so there is nothing stale to purge.
+	if opts.PriorNodeName != b.HostName {
+		if err := deleteStaleMasterLeases(ctx, b.Logger); err != nil {
+			return fmt.Errorf("failed deleting stale etcd master leases: %w", err)
+		}
+	}
+
 	if err := initcmd.RunInitFlow(ctx, b, initOpts); err != nil {
 		// Best-effort: restore gardenlet replicas even when the init flow fails so the cluster is not left with
 		// gardenlet permanently scaled to zero.
@@ -119,6 +133,49 @@ func run(ctx context.Context, opts *Options) error {
 	}
 
 	removeRestoreInProgressMarker(opts.Log, fs)
+	return nil
+}
+
+// masterLeasesEtcdPrefix is the etcd key prefix under which the kube-apiserver stores its master leases. The leases
+// back the endpoints of the `default/kubernetes` Service; a stale entry advertises the prior (lost) apiserver's IP.
+const masterLeasesEtcdPrefix = "/registry/masterleases/"
+
+// deleteStaleMasterLeases removes the etcd master leases left behind by the prior kube-apiserver. On the different-node
+// scenario the restored apiserver comes up with a new IP, but the prior IP still lives in a master lease and would be
+// advertised in the `default/kubernetes` EndpointSlice, causing connectivity attempts to the phantom address (see
+// https://github.com/kubernetes/kubernetes/issues/86812). Deleting the master-lease prefix drops the stale entry and
+// lets the restored apiserver rebuild the endpoints with its own IP.
+//
+// It shells out to etcdctl against the local etcd (127.0.0.1:2379), using the kube-apiserver static pod's etcd client
+// certificates. This mirrors the manual step previously performed by the disaster-recovery scripts. etcdctl is not part
+// of the node image, so it is installed on demand first.
+func deleteStaleMasterLeases(ctx context.Context, logger logr.Logger) error {
+	var (
+		caCert     = staticpod.HostPath("kube-apiserver", "ca-etcd") + "/bundle.crt"
+		clientCert = staticpod.HostPath("kube-apiserver", "etcd-client") + "/tls.crt"
+		clientKey  = staticpod.HostPath("kube-apiserver", "etcd-client") + "/tls.key"
+	)
+
+	logger.Info("Installing etcd-client (provides etcdctl)")
+	install := exec.CommandContext(ctx, "sh", "-c", "apt-get update && apt-get install --yes etcd-client")
+	if output, err := install.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed installing etcd-client (output: %q): %w", string(output), err)
+	}
+
+	logger.Info("Deleting stale etcd master leases", "prefix", masterLeasesEtcdPrefix)
+	command := exec.CommandContext(ctx, "etcdctl",
+		"--endpoints=https://127.0.0.1:2379",
+		"--cacert="+caCert,
+		"--cert="+clientCert,
+		"--key="+clientKey,
+		"del", "--prefix", masterLeasesEtcdPrefix,
+	)
+	command.Env = append(os.Environ(), "ETCDCTL_API=3")
+
+	if output, err := command.CombinedOutput(); err != nil {
+		return fmt.Errorf("failed running etcdctl to delete master leases (output: %q): %w", string(output), err)
+	}
+
 	return nil
 }
 
