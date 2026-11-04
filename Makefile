@@ -446,6 +446,10 @@ ci-e2e-kind-gardenadm-unmanaged-infra-external-gardener: $(KIND) $(YQ)
 	./hack/ci-e2e-kind-gardenadm-unmanaged-infra-external-gardener.sh
 ci-e2e-kind-gardenadm-unmanaged-infra-restore: $(KIND) $(YQ)
 	./hack/ci-e2e-kind-gardenadm-unmanaged-infra-restore.sh
+e2e-kind-gardenadm-unmanaged-infra-restore: $(KIND) $(YQ)
+	./hack/e2e-kind-gardenadm-unmanaged-infra-restore.sh
+e2e-kind-gardenadm-unmanaged-infra-restore-on-same-garden: $(KIND) $(YQ)
+	./hack/e2e-kind-gardenadm-unmanaged-infra-restore-on-same-garden.sh
 ci-e2e-kind-gardenadm-managed-infra: $(KIND) $(YQ)
 	./hack/ci-e2e-kind-gardenadm-managed-infra.sh
 ci-e2e-kind-upgrade: $(KIND) $(YQ)
